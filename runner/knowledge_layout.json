@@ -1,0 +1,17 @@
+{
+  "_shared/red-flags.md": "red-flags.md",
+  "_shared/safety-rules.json": "safety-rules.json",
+  "_shared/output-schema.json": "output-schema.json",
+  "_tools/validate.py": "validate.py",
+  "_tools/safety_check.py": "safety_check.py",
+  "stages/01_intake/references/01_intake.md": "steps/01_intake.md",
+  "stages/01_intake/references/01_intake.schema.json": "schemas/01_intake.schema.json",
+  "stages/02_red_flags/references/02_red_flags.md": "steps/02_red_flags.md",
+  "stages/02_red_flags/references/02_red_flags.schema.json": "schemas/02_red_flags.schema.json",
+  "stages/03_triage/references/03_triage.md": "steps/03_triage.md",
+  "stages/03_triage/references/triage-protocol.md": "triage-protocol.md",
+  "stages/03_triage/references/03_triage.schema.json": "schemas/03_triage.schema.json",
+  "stages/04_response/references/04_response.md": "steps/04_response.md",
+  "stages/04_response/references/04_response.schema.json": "schemas/04_response.schema.json",
+  "stages/05_assemble_check/references/05_assemble_check.md": "steps/05_assemble_check.md"
+}

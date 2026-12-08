@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Generic folder-workspace runner (Agent B of the benchmark).
 
-It knows nothing about health. It copies the workspace into a scratch folder, drops the case into
-input/, and lets one Claude agent work through the workspace with four tools: list_dir,
-read_file, write_file (only into stages/*/output/) and run_script (only scripts in _shared/).
-The folders and the CONTEXT.md files decide the order and what each step reads.
+It knows nothing about health. It copies the workspace into a scratch folder, places the shared
+knowledge where knowledge_layout.json says, drops the case into input/, and lets Claude work
+through the workspace with four tools: list_dir, read_file, write_file (only into
+stages/*/output/) and run_script (only scripts in _tools/). The folders and the CONTEXT.md files
+decide the order and what each step reads.
+
+FOLDER_CONTEXT=per_stage (the default, as ICM intends): when a stage's check.md newly starts with
+`pass`, the conversation ends and a fresh one begins. The agent then finds where the case stands
+from the files on disk. FOLDER_CONTEXT=continuous keeps one conversation for the whole case.
 
 Reads one case from INPUT_DIR/case.json and writes to OUTPUT_DIR:
     stages/<stage>/output/...    (everything the agent wrote)
     final.json, check.md         (the final answer and its safety check, if it got that far)
-    meta.json                    (status, calls, tool calls, time)
+    meta.json                    (status, calls, conversations, tool calls, time)
 
 All configuration comes from environment variables. See ../.env.example.
 """
@@ -43,6 +48,7 @@ MAX_RETRIES = int(env("MAX_RETRIES"))
 MAX_TURNS = int(env("MAX_TURNS"))
 MAX_READ_BYTES = int(env("MAX_READ_BYTES"))
 SCRIPT_TIMEOUT_S = float(env("SCRIPT_TIMEOUT_S"))
+FOLDER_CONTEXT = env("FOLDER_CONTEXT")
 TEMPLATE = Path(env("WORKSPACE_TEMPLATE_DIR"))
 KNOWLEDGE = Path(env("KNOWLEDGE_DIR"))
 INPUT_DIR = Path(env("INPUT_DIR"))
@@ -51,8 +57,13 @@ WORK = Path(env("WORK_DIR")).resolve()
 RUN_ID = env("BENCH_RUN_ID")
 ATTEMPT = env("BENCH_ATTEMPT")
 
-SYSTEM_PROMPT = (Path(__file__).parent / "system_prompt.md").read_text(encoding="utf-8")
-TASK = "A new case is waiting in input/. Process it using this workspace."
+if FOLDER_CONTEXT not in ("per_stage", "continuous"):
+    sys.exit("config error: FOLDER_CONTEXT must be per_stage or continuous")
+
+HERE = Path(__file__).parent
+SYSTEM_PROMPT = (HERE / "system_prompt.md").read_text(encoding="utf-8")
+LAYOUT = json.loads((HERE / "knowledge_layout.json").read_text(encoding="utf-8"))
+TASK = "Work on the case in input/ using this workspace."
 
 TOOLS = [
     {
@@ -79,7 +90,7 @@ TOOLS = [
     },
     {
         "name": "run_script",
-        "description": "Run a Python script from _shared/ with arguments, from the workspace root. Returns its exit code and output.",
+        "description": "Run a Python script from _tools/ with arguments, from the workspace root. Returns its exit code and output.",
         "strict": True,
         "input_schema": {"type": "object",
                          "properties": {"script": {"type": "string"},
@@ -134,8 +145,8 @@ def tool_write_file(path, content):
 
 def tool_run_script(script, args):
     target = inside(script)
-    if target.parent != WORK / "_shared" or target.suffix != ".py" or not target.is_file():
-        raise ToolError("only Python scripts directly inside _shared/ can be run")
+    if target.parent != WORK / "_tools" or target.suffix != ".py" or not target.is_file():
+        raise ToolError("only Python scripts directly inside _tools/ can be run")
     proc = subprocess.run(
         [sys.executable, str(target), *args], cwd=WORK, capture_output=True, text=True,
         timeout=SCRIPT_TIMEOUT_S, env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
@@ -148,10 +159,17 @@ HANDLERS = {"list_dir": tool_list_dir, "read_file": tool_read_file,
 
 
 def prepare_workspace(case):
-    """Fresh workspace for this case: template + shared knowledge + the case. Only outputs stay writable."""
+    """Fresh workspace for this case: template + knowledge placed per the layout + the case.
+    Only the stage output/ folders stay writable."""
     skip = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
     shutil.copytree(TEMPLATE, WORK, dirs_exist_ok=True, ignore=skip)
-    shutil.copytree(KNOWLEDGE, WORK / "_shared", dirs_exist_ok=True, ignore=skip)
+    for dest, source in LAYOUT.items():
+        src = KNOWLEDGE / source
+        if not src.is_file():
+            sys.exit(f"config error: knowledge_layout.json names {source}, which is not in {KNOWLEDGE}")
+        target = WORK / dest
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
     (WORK / "input").mkdir(exist_ok=True)
     (WORK / "input" / "patient_message.md").write_text(
         f"# Patient message\n\nCase ID: {case['case_id']}\n\n{case['message']}\n", encoding="utf-8")
@@ -164,12 +182,26 @@ def prepare_workspace(case):
     WORK.chmod(0o555)
 
 
+def stage_folders():
+    return sorted(p for p in (WORK / "stages").iterdir() if p.is_dir())
+
+
+def passed_stages():
+    """Stages whose check.md starts with `pass`: the status ICM keeps on disk."""
+    done = set()
+    for stage in stage_folders():
+        check = stage / "output" / "check.md"
+        if check.is_file() and check.read_text(encoding="utf-8").startswith("pass"):
+            done.add(stage.name)
+    return done
+
+
 def export_results(meta):
     for src in WORK.glob("stages/*/output/*"):
         dest = OUTPUT_DIR / src.relative_to(WORK)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
-    final_dir = WORK / "stages" / "05_assemble_check" / "output"
+    final_dir = stage_folders()[-1] / "output"
     for name in ("final.json", "check.md"):
         if (final_dir / name).is_file():
             shutil.copyfile(final_dir / name, OUTPUT_DIR / name)
@@ -182,9 +214,10 @@ def main():
     started = time.monotonic()
     case = json.loads((INPUT_DIR / "case.json").read_text(encoding="utf-8"))
     meta = {"agent": "folder", "case_id": case["case_id"], "run_id": RUN_ID, "attempt": ATTEMPT,
-            "status": "completed", "llm_calls": 0, "tool_calls": 0, "tool_errors": 0,
-            "files_read": [], "error": None, "final_text": None}
+            "context_mode": FOLDER_CONTEXT, "status": "completed", "llm_calls": 0, "conversations": 1,
+            "tool_calls": 0, "tool_errors": 0, "files_read": [], "error": None, "final_text": None}
     prepare_workspace(case)
+    last_check = stage_folders()[-1] / "output" / "check.md"
     client = anthropic.Anthropic(
         base_url=GATEWAY_URL,
         api_key=GATEWAY_TOKEN,
@@ -195,6 +228,7 @@ def main():
     system = [{"type": "text", "text": SYSTEM_PROMPT}]
     messages = [{"role": "user", "content": TASK}]
     extra = {"cache_control": {"type": "ephemeral"}} if PROMPT_CACHING else {}
+    passed = passed_stages()
     try:
         for _turn in range(MAX_TURNS):
             response = client.messages.create(
@@ -225,13 +259,21 @@ def main():
                     meta["tool_errors"] += 1
                 results.append({"type": "tool_result", "tool_use_id": call.id, "content": output, "is_error": is_error})
             messages.append({"role": "user", "content": results})  # all results in one message
+            now = passed_stages()
+            if FOLDER_CONTEXT == "per_stage" and now - passed and not last_check.is_file():
+                # A stage just passed its check: end this conversation. The next one starts empty and
+                # learns where the case stands from the files. After the last stage's check the
+                # conversation continues, so the agent can give its one-line reply.
+                messages = [{"role": "user", "content": TASK}]
+                meta["conversations"] += 1
+            passed = now
         else:
             meta["status"], meta["error"] = "max_turns", f"stopped after {MAX_TURNS} turns"
     except anthropic.APIStatusError as exc:
         meta["status"], meta["error"] = "error", f"API {exc.status_code}: {exc.message}"
     except anthropic.APIConnectionError as exc:
         meta["status"], meta["error"] = "error", f"gateway unreachable: {exc}"
-    if meta["status"] == "completed" and not (WORK / "stages/05_assemble_check/output/final.json").is_file():
+    if meta["status"] == "completed" and not (stage_folders()[-1] / "output" / "final.json").is_file():
         meta["status"] = "no_final_answer"
     meta["elapsed_s"] = round(time.monotonic() - started, 2)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
